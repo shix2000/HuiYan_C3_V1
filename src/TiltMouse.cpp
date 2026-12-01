@@ -36,6 +36,7 @@ int8_t counts(float velocity,float dt,float& remainder){
   return int8_t(whole);
 }
 }
+bool isReady(){return calibrated;}
 void reset(){
   running=calibrated=haveTime=quiet=timedOut=false;count=0;
   movingX=movingY=false;remainderX=remainderY=0;

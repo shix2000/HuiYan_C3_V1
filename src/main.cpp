@@ -8,6 +8,8 @@
 #include "PairButton.h"
 #include "Gesture.h"
 #include "TiltMouse.h"
+#include "StatusLed.h"
+#include <cmath>
 
 #define SDA_PIN 4
 #define SCL_PIN 5
@@ -34,6 +36,8 @@ Button button=Button::Idle;
 bool releasePending=false;
 uint32_t pressedAt=0;
 uint32_t mouseBlockedAt=0;
+bool imuDataHealthy=false;
+uint32_t lastImuOk=0;
 
 // One HOGP service, keyboard ID 1 (8 bytes), relative mouse ID 2 (3 bytes).
 static uint8_t reportMap[]={
@@ -111,6 +115,7 @@ void click(bool doubleClick, uint32_t now) {
   }
   // Even a failed enqueue requires a zero report before accepting more input.
   releasePending=true; pressedAt=now;
+  if(sent) StatusLed::acknowledge(now);
   if(!sent) Serial.println("# HID_PRESS_FAILED");
 }
 void buttonTick(uint32_t now, bool down, bool up) {
@@ -154,8 +159,20 @@ void requestPairing(uint32_t now) {
   NimBLEDevice::getAdvertising()->start();
   Serial.println("# PAIR WINDOW 60s (Just Works, no MITM protection)");
 }
+void updateStatusLed(uint32_t now,bool fatal=false){
+  StatusLed::Inputs status;
+  status.fault=fatal || !imuReady || !imuDataHealthy || now-lastImuOk>100;
+  status.recording=recording;status.capturing=recordActive;
+  status.pairing=pairWindow();status.connected=ready;
+  status.mouse=mouseMode;status.gesturePaused=!gesturesEnabled;
+  status.calibrating=waitRelease || (mouseMode?!TiltMouse::isReady():
+    gesturesEnabled && Gesture::feedback()==Gesture::Feedback::Calibrating);
+  status.gestureReady=Gesture::feedback()==Gesture::Feedback::Ready;
+  StatusLed::update(now,status);
+}
 void setup() {
   Serial.begin(115200);
+  if(!StatusLed::begin(millis())) Serial.println("# RGB LED PWM INIT FAILED; other functions remain available");
   pinMode(PINCH_PIN,INPUT_PULLUP);
   PairButton::begin();
   Wire.begin(SDA_PIN,SCL_PIN); Wire.setClock(100000);
@@ -167,12 +184,14 @@ void setup() {
     mpu.setGyroRange(MPU6050_RANGE_2000_DEG);
     mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
   }
+  imuDataHealthy=imuReady;lastImuOk=millis();
+  updateStatusLed(millis());
   Serial.println("# BLE INIT BEGIN (NimBLE 2.5.2)");
   Serial.flush();
   if (!NimBLEDevice::init("HuiYan V0.4")) {
     Serial.println("# BLE INIT FAILED: HID disabled; restart required");
     // Do not dereference server/report pointers after initialization failure.
-    while (true) delay(1000);
+    while (true){updateStatusLed(millis(),true);delay(5);}
   }
   Serial.println("# BLE INIT OK");
   NimBLEDevice::setSecurityAuth(true,false,true); // Bonding, no display/keyboard (Just Works).
@@ -248,7 +267,8 @@ void loop() {
     } else if((c=='u' || c=='d') && ready && !mouseMode && !recording &&
               !waitRelease && button==Button::Idle && stableState==HIGH && !releasePending){
       uint8_t k[8]={0,0,uint8_t(c=='u'?0x4B:0x4E),0,0,0,0,0};
-      keyboardReport->notify(k,sizeof(k)); releasePending=true; pressedAt=now;
+      if(keyboardReport->notify(k,sizeof(k))) StatusLed::acknowledge(now);
+      releasePending=true; pressedAt=now;
     } else if(ready && mouseMode && !recording && !waitRelease &&
               button==Button::Idle && stableState==HIGH && !releasePending){
       int8_t x=c=='h'?-10:c=='l'?10:0, y=c=='k'?-10:c=='j'?10:0;
@@ -294,7 +314,7 @@ void loop() {
     uint8_t bytes[14];
     if(valid){valid=Wire.requestFrom(imuAddress,uint8_t(14))==14;}
     if(valid){for(auto& b:bytes)b=Wire.read();}
-    else {while(Wire.available())Wire.read();Gesture::reset();TiltMouse::reset();}
+    else {imuDataHealthy=false;while(Wire.available())Wire.read();Gesture::reset();TiltMouse::reset();}
     if((!valid || millis()-now>100) && gestureDebug && !recording && now-lastReadErrorLog>=1000){
       lastReadErrorLog=now;
       Serial.printf("# GST IMU_READ_ERROR valid=%u read_ms=%lu address=0x%02X\n",unsigned(valid),(unsigned long)(millis()-now),imuAddress);
@@ -304,6 +324,11 @@ void loop() {
       // Preserve configured +/-8g and +/-2000 deg/s ranges.
       Gesture::Sample sample{readAxis(0)*9.80665f/4096,readAxis(2)*9.80665f/4096,readAxis(4)*9.80665f/4096,
         readAxis(8)*0.0174532925f/16.4f,readAxis(10)*0.0174532925f/16.4f,readAxis(12)*0.0174532925f/16.4f};
+      float accelerationMagnitude=std::sqrt(sample.ax*sample.ax+sample.ay*sample.ay+sample.az*sample.az);
+      imuDataHealthy=std::isfinite(accelerationMagnitude) && accelerationMagnitude>0.1f &&
+        std::isfinite(sample.gx) && std::isfinite(sample.gy) && std::isfinite(sample.gz) &&
+        std::fabs(sample.gx)<=34 && std::fabs(sample.gy)<=34 && std::fabs(sample.gz)<=34;
+      if(imuDataHealthy) lastImuOk=now;
       if(recording && recordActive && stableState==LOW)
         Serial.printf("%lu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",(unsigned long)now,
           sample.ax,sample.ay,sample.az,sample.gx,sample.gy,sample.gz);
@@ -321,9 +346,11 @@ void loop() {
       if(event && !releasePending){
         uint8_t k[8]={0,0,uint8_t(event>0?0x4E:0x4B),0,0,0,0,0};
         bool sent=keyboardReport->notify(k,sizeof(k));releasePending=true;pressedAt=now;
+        if(sent) StatusLed::acknowledge(now);
         Serial.println(sent?(event>0?"# GESTURE NEXT":"# GESTURE PREVIOUS"):"# HID_PRESS_FAILED");
       }
-    } else if(valid){Gesture::reset();TiltMouse::reset();}
+    } else if(valid){imuDataHealthy=false;Gesture::reset();TiltMouse::reset();}
   }
+  updateStatusLed(millis());
   delay(1);
 }

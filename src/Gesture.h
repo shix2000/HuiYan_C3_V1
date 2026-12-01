@@ -8,4 +8,6 @@ void reset();
 void setDebug(bool enabled);
 void setAutoRestore(bool enabled);
 bool autoRestore();
+enum class Feedback { Calibrating, Waiting, Ready };
+Feedback feedback(); // Read-only LED state; does not affect recognition.
 }

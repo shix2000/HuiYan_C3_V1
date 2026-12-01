@@ -70,6 +70,11 @@ struct Trace {
 float length(float x,float y,float z){return std::sqrt(x*x+y*y+z*z);}
 void restartQuiet(){quiet=false;quietAt=0;}
 }
+Feedback feedback(){
+  if(autoSampling || state==State::Calibrate)return Feedback::Calibrating;
+  if(state==State::Ready || state==State::Candidate)return Feedback::Ready;
+  return Feedback::Waiting;
+}
 void setDebug(bool enabled){debugOutput=enabled;}
 bool autoRestore(){return autoRestoreEnabled;}
 void setAutoRestore(bool enabled){
