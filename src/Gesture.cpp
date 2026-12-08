@@ -1,4 +1,5 @@
 #include "Gesture.h"
+#include "GestureStability.h"
 #include <cmath>
 #include <Arduino.h>
 namespace Gesture {
@@ -28,8 +29,13 @@ uint32_t autoStarted=0;
 float autoX=0,autoY=0,autoZ=0,autoPath=0;
 float autoAx=0,autoAy=0,autoAz=0,autoGx=0,autoGy=0,autoGz=0;
 unsigned autoCount=0;
-constexpr uint32_t AutoWaitMs=5000, AutoStableMs=2000;
-constexpr float AutoPoseCos=0.998629535f; // 3deg pose drift during the stable window.
+constexpr uint32_t AutoWaitMs=1000, AutoStableMs=500;
+constexpr float AutoSpeedLimit=15.0f;
+constexpr float AutoPoseCos=0.992546152f; // 7deg drift during automatic sampling.
+constexpr float AccelMin=7.84532f, AccelMax=11.76798f; // 0.8..1.2g; observed steady norm ~11.
+StabilityWindow accelWindow;
+float accelNorm=0,gyroSpeed=0;
+const char* stabilityReason="warming_up";
 void cancelAuto(const char* why){
   if(autoSampling && debugOutput) Serial.printf("# GST AUTO_CALIBRATE_CANCEL reason=%s\n",why);
   autoSampling=false;autoStarted=0;autoCount=0;autoPath=0;
@@ -55,7 +61,7 @@ struct Trace {
     float norm=std::sqrt(s.ax*s.ax+s.ay*s.ay+s.az*s.az);
     float dot=norm>0?(s.ax*nx+s.ay*ny+s.az*nz)/norm:0;
     float neutralAngle=std::acos(fmaxf(-1.0f,fminf(1.0f,dot)))*57.29578f;
-    Serial.printf("# GST t=%lu %s->%s reason=%s a=[%.2f %.2f %.2f]m/s2 g=[%.1f %.1f %.1f]deg/s quiet_ms=%lu n=%u bias=[%.1f %.1f %.1f] angle=%.1f consistency=%.2f axis=%.2f neutral=%u neutral_deg=%.1f ref=[%.2f %.2f %.2f] candidate_ms=%lu low_ms=%lu neutral_loss_ms=%lu max_rotation_deg=%.0f neutral_limit_deg=%.0f direction=%d return_ms=%lu auto_restore=%u auto_stable_ms=%lu\n",
+    Serial.printf("# GST t=%lu %s->%s reason=%s a=[%.2f %.2f %.2f]m/s2 g=[%.1f %.1f %.1f]deg/s quiet_ms=%lu n=%u bias=[%.1f %.1f %.1f] angle=%.1f consistency=%.2f axis=%.2f neutral=%u neutral_deg=%.1f ref=[%.2f %.2f %.2f] candidate_ms=%lu low_ms=%lu neutral_loss_ms=%lu max_rotation_deg=%.0f neutral_limit_deg=%.0f direction=%d return_ms=%lu auto_restore=%u auto_stable_ms=%lu a_norm=%.3f gyro_speed=%.2f accel_span=%.3f accel_window_ms=%lu stability=%s\n",
       (unsigned long)now,stateName(before),stateName(state),reason,s.ax,s.ay,s.az,
       s.gx*57.29578f,s.gy*57.29578f,s.gz*57.29578f,
       (unsigned long)(quiet?now-quietAt:0),count,bx,by,bz,angle,total>0?aligned/total:0,
@@ -64,7 +70,8 @@ struct Trace {
       (unsigned long)(lowSpeed?now-lowSpeedAt:0),
       (unsigned long)(neutralLossPending?now-neutralLostAt:0),MaxRotationDeg,NeutralToleranceDeg,direction,
       (unsigned long)(confirmingReturn && (before==State::Candidate || state==State::Candidate)?now-returnStarted:0),
-      unsigned(autoRestoreEnabled),(unsigned long)(autoSampling?now-autoStarted:0));
+      unsigned(autoRestoreEnabled),(unsigned long)(autoSampling?now-autoStarted:0),
+      accelNorm,gyroSpeed,accelWindow.spread,(unsigned long)accelWindow.spanMs,stabilityReason);
   }
 };
 float length(float x,float y,float z){return std::sqrt(x*x+y*y+z*z);}
@@ -81,7 +88,7 @@ void setAutoRestore(bool enabled){
   cancelAuto("setting_changed");autoRestoreEnabled=enabled;
   recoveryWaiting=false;recoverySince=recoveryLastHint=0;
 }
-void reset(){cancelAuto("reset_or_output_gate");confirmingReturn=false;returnStarted=phaseStarted=0;recoveryWaiting=false;recoverySince=recoveryLastHint=0;neutralLossPending=false;neutralLostAt=0;lowSpeed=false;lowSpeedAt=0;reason="reset_hold_current_neutral_1s";angle=total=aligned=axisEnergy=allEnergy=0;direction=0;state=State::Calibrate;haveTime=false;restartQuiet();count=0;sx=sy=sz=ux=uy=uz=0;}
+void reset(){accelWindow.clear();cancelAuto("reset_or_output_gate");confirmingReturn=false;returnStarted=phaseStarted=0;recoveryWaiting=false;recoverySince=recoveryLastHint=0;neutralLossPending=false;neutralLostAt=0;lowSpeed=false;lowSpeedAt=0;reason="reset_hold_current_neutral_1s";angle=total=aligned=axisEnergy=allEnergy=0;direction=0;state=State::Calibrate;haveTime=false;restartQuiet();count=0;sx=sy=sz=ux=uy=uz=0;}
 int update(const Sample& s,uint32_t now,bool enabled){
   Trace trace{s,now,state};
   if(!enabled){reason="output_gate_closed";reset();return 0;}
@@ -92,11 +99,19 @@ int update(const Sample& s,uint32_t now,bool enabled){
   float dt=haveTime?(now-previous)*0.001f:0;
   previous=now;haveTime=true;
   float x=s.gx*57.29578f-bx,y=s.gy*57.29578f-by,z=s.gz*57.29578f-bz;
-  bool still=length(x,y,z)<15 && a>8.826f && a<10.788f;
+  accelNorm=a;gyroSpeed=length(x,y,z);
+  accelWindow.add(now,a,s.ax/a,s.ay/a,s.az/a);
+  bool accelInRange=a>AccelMin && a<AccelMax;
+  stabilityReason=!accelInRange?"accel_magnitude_out_of_range":
+    !accelWindow.full?"accel_window_warming":
+    !accelWindow.magnitudeStable?"accel_window_unstable":
+    !accelWindow.poseStable?"pose_window_unstable":"stable";
+  bool still=gyroSpeed<15 && accelInRange && accelWindow.stable();
   if(state==State::Calibrate){
     // Initial bias estimate uses raw rates; never retain a previous mounting.
-    still=length(s.gx,s.gy,s.gz)*57.29578f<15 && a>8.826f && a<10.788f;
-    reason=still?"calibrating_hold_still_1s":"calibration_not_still";
+    float rawSpeed=length(s.gx,s.gy,s.gz)*57.29578f;
+    still=rawSpeed<15 && accelInRange && accelWindow.stable();
+    reason=still?"calibrating_hold_still_1s":rawSpeed>=15?"calibration_gyro_over_15deg_s":stabilityReason;
     if(!still){restartQuiet();count=0;sx=sy=sz=ux=uy=uz=0;return 0;}
     if(!quiet){quiet=true;quietAt=now;}
     sx+=s.gx*57.29578f;sy+=s.gy*57.29578f;sz+=s.gz*57.29578f;
@@ -111,48 +126,64 @@ int update(const Sample& s,uint32_t now,bool enabled){
   float dot=(s.ax*nx+s.ay*ny+s.az*nz)/a;
   bool neutral=dot>=NeutralCos; // Reference changes only after manual or gated automatic calibration.
   if(state==State::Arming || state==State::Lockout){
-    reason=!still?"waiting_still":!neutral?"waiting_return_neutral":"waiting_quiet_or_cooldown";
-    // Rejected candidates return to ARMING, so recovery guidance must cover both states.
-    // Only count continuous stationary time outside neutral; motion/return resets it.
-    if(still && !neutral){
-      if(!recoveryWaiting){recoveryWaiting=true;recoverySince=recoveryLastHint=now;}
-      if(debugOutput && now-recoverySince>=5000 && now-recoveryLastHint>=5000){
-        recoveryLastHint=now;
-        float degrees=std::acos(fmaxf(-1.0f,fminf(1.0f,dot)))*57.29578f;
-        Serial.printf("# GST RECOVERY state=%s neutral_deg=%.1f limit=%.0f: return to calibrated pose OR send n and hold desired neutral still until READY. Automatic restore requires enabled setting and stable pose.\n",stateName(state),degrees,NeutralToleranceDeg);
+    reason=!still?(gyroSpeed>=15?"waiting_gyro_over_15deg_s":stabilityReason):
+      !neutral?"waiting_return_neutral":"waiting_quiet_or_cooldown";
+    // Count elapsed time in ARMING/LOCKOUT, independent of motion or old neutral.
+    if(!recoveryWaiting){recoveryWaiting=true;recoverySince=recoveryLastHint=now;}
+    if(debugOutput && now-recoverySince>=AutoWaitMs && now-recoveryLastHint>=AutoWaitMs){
+      recoveryLastHint=now;
+      float degrees=std::acos(fmaxf(-1.0f,fminf(1.0f,dot)))*57.29578f;
+      Serial.printf("# GST RECOVERY state=%s neutral_deg=%.1f limit=%.0f: return to calibrated pose OR send n. Automatic restore: after 1s waiting, hold any pose stable 0.5s; movement restarts only stable window.\n",stateName(state),degrees,NeutralToleranceDeg);
+    }
+    // Preserve the fast ordinary return path, even after automatic recovery is eligible.
+    if(still && neutral){
+      if(!quiet){quiet=true;quietAt=now;}
+      if(now-quietAt>=300 && (state!=State::Lockout || now-lastOutput>=600)){
+        cancelAuto("normal_return_ready");
+        state=State::Ready;recoveryWaiting=false;recoverySince=recoveryLastHint=0;neutralLossPending=false;neutralLostAt=0;reason="ready_neutral_confirmed";
+        angle=total=aligned=axisEnergy=allEnergy=0;
+        direction=0;confirmingReturn=false;returnStarted=phaseStarted=0;lowSpeed=false;lowSpeedAt=0;restartQuiet();
+        return 0;
       }
-    } else {recoveryWaiting=false;recoverySince=recoveryLastHint=0;}
-    // Existing recovery timer is continuous stationary time outside the old neutral.
-    // Once 5s elapses, collect 2s more; never output HID from this branch.
+    } else restartQuiet();
+    // Once 1s has elapsed, require a fresh continuous 0.5s stable window anywhere.
     if(autoRestoreEnabled && recoveryWaiting && now-recoverySince>=AutoWaitMs){
       float speed=length(x,y,z);
       if(!autoSampling){
-        if(speed<8){
+        if(speed>=AutoSpeedLimit)reason="auto_wait_gyro_over_15deg_s";
+        if(still && speed<AutoSpeedLimit){
           autoSampling=true;autoStarted=now;autoCount=0;autoPath=0;
           autoX=s.ax/a;autoY=s.ay/a;autoZ=s.az/a;
           autoAx=autoAy=autoAz=autoGx=autoGy=autoGz=0;
-          if(debugOutput) Serial.println("# GST AUTO_CALIBRATE_BEGIN: hold pose stable 2s; movement cancels");
+          if(debugOutput) Serial.println("# GST AUTO_CALIBRATE_BEGIN: hold any pose stable 0.5s; gyro<15deg/s, pose<=7deg, accel=0.8..1.2g; movement restarts stable window");
         }
       }
       if(autoSampling){
         float poseDot=(s.ax*autoX+s.ay*autoY+s.az*autoZ)/a;
         autoPath+=speed*dt;
-        if(!still || neutral || speed>=8 || poseDot<AutoPoseCos || autoPath>8){
-          cancelAuto("movement_or_return_to_old_neutral");
-          recoveryWaiting=false;recoverySince=recoveryLastHint=0;
-          reason="auto_calibration_cancelled";return 0;
+        const char* cancelReason=!accelInRange?"accel_magnitude_out_of_range":
+          speed>=AutoSpeedLimit?"gyro_over_15deg_s":
+          !accelWindow.full?"accel_window_warming":
+          !accelWindow.magnitudeStable?"accel_window_unstable":
+          poseDot<AutoPoseCos?"pose_drift_over_7deg":
+          !accelWindow.poseStable?"pose_window_unstable":
+          autoPath>8?"rotation_path_over_8deg":nullptr;
+        if(cancelReason){
+          cancelAuto(cancelReason);
+          reason=cancelReason;return 0;
         }
         autoAx+=s.ax;autoAy+=s.ay;autoAz+=s.az;
         autoGx+=s.gx*57.29578f;autoGy+=s.gy*57.29578f;autoGz+=s.gz*57.29578f;++autoCount;
-        reason="auto_calibrating_stable_2s";
-        if(now-autoStarted>=AutoStableMs && autoCount>=80){
+        reason="auto_calibrating_stable_500ms";
+        if(now-autoStarted>=AutoStableMs && autoCount>=20){
           // Apply the stable-window averages atomically within this loop tick.
           float norm=length(autoAx,autoAy,autoAz);
           float newNx=autoAx/norm,newNy=autoAy/norm,newNz=autoAz/norm;
           float newBx=autoGx/autoCount,newBy=autoGy/autoCount,newBz=autoGz/autoCount;
           unsigned samples=autoCount;
           autoSampling=false; // Completion is not a cancellation.
-          reset();nx=newNx;ny=newNy;nz=newNz;bx=newBx;by=newBy;bz=newBz;
+          auto stableHistory=accelWindow;
+          reset();accelWindow=stableHistory;nx=newNx;ny=newNy;nz=newNz;bx=newBx;by=newBy;bz=newBz;
           count=samples;state=State::Arming;reason="auto_calibration_complete";
           // Still require the ordinary 300ms stationary arming period; no queued event.
           if(debugOutput) Serial.println("# GST AUTO_CALIBRATE_COMPLETE: new neutral saved for this session; wait for READY");
@@ -160,18 +191,8 @@ int update(const Sample& s,uint32_t now,bool enabled){
         return 0;
       }
     } else if(autoSampling){
-      cancelAuto("movement_or_return_or_disabled");
-      recoveryWaiting=false;recoverySince=recoveryLastHint=0;
+      cancelAuto("auto_restore_disabled");
     }
-    if(still && neutral){
-      if(!quiet){quiet=true;quietAt=now;}
-      if(now-quietAt>=300 && (state!=State::Lockout || now-lastOutput>=600)){
-        state=State::Ready;recoveryWaiting=false;recoverySince=recoveryLastHint=0;neutralLossPending=false;neutralLostAt=0;reason="ready_neutral_confirmed";
-        // Do not display metrics from a previous rejected gesture as a new candidate.
-        angle=total=aligned=axisEnergy=allEnergy=0;
-        direction=0;confirmingReturn=false;returnStarted=phaseStarted=0;lowSpeed=false;lowSpeedAt=0;restartQuiet();
-      }
-    } else restartQuiet();
     return 0;
   }
   if(state==State::Ready){
